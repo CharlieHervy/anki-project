@@ -708,14 +708,23 @@ async def get_session_source(
     x_user_id: str = Header(...),
     db: Session = Depends(get_db)
 ):
-    """Returnerar källmaterialet för en specifik session."""
+    """
+    Returnerar källmaterialet och rubriken för en specifik session.
+
+    Rubriken följer med hit (i stället för i /api/cards) eftersom frontend
+    redan hämtar källan varje gång granskningsvyn öppnas — den behövs för
+    AI-studiefilen. null när modellen inte gav någon TITLE-rad.
+    """
     session = db.query(SessionModel).filter(
         SessionModel.id == session_id,
         SessionModel.user_id == x_user_id
     ).first()
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    return {"source_material": session.source_material or ""}
+    return {
+        "source_material": session.source_material or "",
+        "title": session.title,
+    }
 
 
 class ExplainCardItem(BaseModel):

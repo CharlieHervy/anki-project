@@ -6,6 +6,7 @@ import { useUser, useClerk } from '@clerk/nextjs'
 import ReactMarkdown from 'react-markdown'
 import Navbar from './components/Navbar'
 import styles from './page.module.css'
+import { buildStudyFile, studyFileName, downloadTextFile } from './lib/studyFile'
 
 const API = 'https://anki-project-production.up.railway.app'
 
@@ -179,6 +180,27 @@ function PencilIcon() {
   )
 }
 
+// Download arrow for the AI study-file button. Same stroke style as PencilIcon.
+function DownloadIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="13"
+      height="13"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 4v11" />
+      <path d="M7 10.5l5 5 5-5" />
+      <path d="M5 20h14" />
+    </svg>
+  )
+}
+
 // Zone 3 (log) — formats the non-editable CORRECTED / EXTERNAL marking, or
 // returns null so the zone is omitted entirely when there is no marking.
 function loggDisplay(logg?: string): string | null {
@@ -236,6 +258,11 @@ export default function Home() {
   const [paymentSuccess, setPaymentSuccess] = useState(false)
   const [sourceMaterial, setSourceMaterial] = useState<string | null>(null)
   const [showSource, setShowSource] = useState(false)
+  // Sessionens rubrik (modellens TITLE-rad). Hämtas tillsammans med källan och
+  // används bara som rubrik och filnamn i AI-studiefilen.
+  const [sessionTitle, setSessionTitle] = useState<string | null>(null)
+  // Kort bekräftelse på knappen efter nedladdning av AI-studiefilen.
+  const [studyFileSaved, setStudyFileSaved] = useState(false)
 
   // One-time educational modal: shown the first time a Pro user generates with
   // text over 3,000 words (a 2–3 pool-generation upload). Gated by localStorage.
@@ -317,7 +344,10 @@ export default function Home() {
           headers: { 'x-user-id': user.id },
         })
           .then(r => r.json())
-          .then(src => setSourceMaterial(src.source_material ?? null))
+          .then(src => {
+            setSourceMaterial(src.source_material ?? null)
+            setSessionTitle(src.title ?? null)
+          })
           .catch(() => {})
       })
       .catch(() => {})
@@ -574,7 +604,10 @@ export default function Home() {
             headers: authHeaders,
           })
             .then(r => r.json())
-            .then(data => setSourceMaterial(data.source_material ?? null))
+            .then(data => {
+              setSourceMaterial(data.source_material ?? null)
+              setSessionTitle(data.title ?? null)
+            })
             .catch(() => {})
           setTimeout(() => setState('review'), 800)
           return
@@ -646,7 +679,10 @@ export default function Home() {
       // som i standardflödet. Chatten läser sidorna server-side via session_id.
       fetch(`${API}/api/sessions/${data.session_id}/source`, { headers: authHeaders })
         .then(r => r.json())
-        .then(src => setSourceMaterial(src.source_material ?? null))
+        .then(src => {
+          setSourceMaterial(src.source_material ?? null)
+          setSessionTitle(src.title ?? null)
+        })
         .catch(() => {})
       setTimeout(() => setState('review'), 400)
     } catch {
@@ -980,6 +1016,8 @@ export default function Home() {
     setQuotaExceededReason(null)
     setSourceMaterial(null)
     setShowSource(false)
+    setSessionTitle(null)
+    setStudyFileSaved(false)
     setSessionId('')
     setDeckName('')
     setShowMultiGenModal(false)
@@ -1104,6 +1142,22 @@ export default function Home() {
   }
 
   const approvedCount = cards.filter(c => c.approved).length
+
+  // AI-studiefilen: alla kort (även underkända, numrerade som på sidan) plus
+  // källtexten, som en .md-fil att ladda upp till en AI-chatt. Rubriken
+  // faller tillbaka på kortlekens namn om modellen inte gav någon.
+  function handleDownloadStudyFile() {
+    const storedDeck = cards[0]?.deck ?? ''
+    const title =
+      sessionTitle?.trim() ||
+      deckName.trim() ||
+      (storedDeck && storedDeck !== 'Huvudmeny' ? storedDeck : '') ||
+      'Dimindo cards'
+    const content = buildStudyFile({ title, cards, sourceMaterial })
+    downloadTextFile(content, studyFileName(title))
+    setStudyFileSaved(true)
+    setTimeout(() => setStudyFileSaved(false), 2500)
+  }
 
   // Free plan genuinely near the wall: 0-1 lifetime generations left AND no
   // Quick Refill credits to fall back on. Only then do we surface the proactive
@@ -1578,14 +1632,30 @@ export default function Home() {
               </button>
             </div>
 
-            {sourceMaterial && (
+            {/* Verktygsrad: källtexten till vänster, AI-studiefilen till
+                höger. Ligger ovanför korten så att filen går att hämta direkt
+                utan att scrolla igenom hela leken. */}
+            <div className={styles.reviewTools}>
+              {sourceMaterial ? (
+                <button
+                  className={styles.sourceToggle}
+                  onClick={() => setShowSource(prev => !prev)}
+                >
+                  {showSource ? 'Hide source material ↑' : 'Show source material ↓'}
+                </button>
+              ) : (
+                <span />
+              )}
               <button
-                className={styles.sourceToggle}
-                onClick={() => setShowSource(prev => !prev)}
+                className={styles.studyFileBtn}
+                onClick={handleDownloadStudyFile}
+                disabled={cards.length === 0}
+                title="A text file with every card and the source material — upload it to ChatGPT, Claude or Gemini and study with the AI."
               >
-                {showSource ? 'Hide source material ↑' : 'Show source material ↓'}
+                <DownloadIcon />
+                {studyFileSaved ? 'Downloaded ✓' : 'Download for AI study (.md)'}
               </button>
-            )}
+            </div>
 
             {sourceMaterial && showSource && (
               <div className={styles.sourcePanel}>
