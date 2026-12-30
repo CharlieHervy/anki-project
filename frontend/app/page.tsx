@@ -1276,7 +1276,7 @@ export default function Home() {
     imageBusyIds.size > 0
       ? 'Uploading image…'
       // Fast text: knappen öppnar en panel där urvalet görs, så den ska inte
-      // lova ett visst antal eller en viss filtyp.
+      // lova ett visst antal, eller en viss filtyp.
       : 'Export cards to Anki →'
 
   // AI-studiefilen: alla kort (även underkända, numrerade som på sidan) plus
