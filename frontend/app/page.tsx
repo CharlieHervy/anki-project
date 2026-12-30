@@ -46,7 +46,15 @@ type Card = {
   // log field — glossary cards are never marked CORRECTED/EXTERNAL.
   card_type: 'cloze' | 'qa' | 'vocab'
   images?: CardImage[]
+  // Exportspårning. exported_at = senaste export (ISO), null = aldrig.
+  // changed_since_export = texten eller bilderna har ändrats sedan dess, så
+  // att kortet behöver skickas till Anki igen. Saknas båda (äldre backend)
+  // behandlas kortet som aldrig exporterat.
+  exported_at?: string | null
+  changed_since_export?: boolean
 }
+
+type ExportStatus = Pick<Card, 'exported_at' | 'changed_since_export'>
 
 // Glossary mode. Standard is the default on every page load — the mode is
 // deliberately not remembered between sessions, so glossary is always a
@@ -77,7 +85,7 @@ type Session = {
   card_count: number
 }
 
-type AppState = 'upload' | 'generating' | 'review' | 'exporting' | 'done'
+type AppState = 'upload' | 'generating' | 'review'
 
 type Quota =
   | {
@@ -210,6 +218,51 @@ function loggDisplay(logg?: string): string | null {
   return null
 }
 
+// Exportpanelens nummerfält: "14–27, 1–13 40" → [1..13, 14..27, 40].
+// Kortnumren är desamma som på sidan (1-baserade). Tankstreck, minus och
+// långa streck räknas lika, mellanslag runt strecket ignoreras, och ett
+// baklänges intervall ("27–14") vänds. Allt som inte går att tolka — eller
+// ligger utanför 1..max — returneras som invalid i stället för att tyst
+// ignoreras, så att användaren ser exakt vad som inte kom med.
+function parseCardRanges(input: string, max: number): { numbers: number[]; invalid: string[] } {
+  const normalised = input.replace(/[–—−]/g, '-').replace(/\s*-\s*/g, '-')
+  const tokens = normalised.split(/[,;\s]+/).filter(Boolean)
+  const picked = new Set<number>()
+  const invalid: string[] = []
+  for (const token of tokens) {
+    const single = /^(\d+)$/.exec(token)
+    const range = /^(\d+)-(\d+)$/.exec(token)
+    if (single) {
+      const n = Number(single[1])
+      if (n >= 1 && n <= max) picked.add(n)
+      else invalid.push(token)
+    } else if (range) {
+      let from = Number(range[1])
+      let to = Number(range[2])
+      if (from > to) [from, to] = [to, from]
+      if (from < 1 || to > max) {
+        invalid.push(token.replace('-', '–'))
+        continue
+      }
+      for (let n = from; n <= to; n++) picked.add(n)
+    } else {
+      invalid.push(token)
+    }
+  }
+  return { numbers: [...picked].sort((a, b) => a - b), invalid }
+}
+
+// "30 Dec" — kort nog för kortets översta rad.
+function formatExportDate(iso: string): string {
+  return new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+}
+
+// Ett kort behöver skickas till Anki om det är godkänt och antingen aldrig
+// exporterats eller ändrats sedan exporten.
+function needsExport(card: Card): boolean {
+  return card.approved && (!card.exported_at || card.changed_since_export === true)
+}
+
 export default function Home() {
   const { user, isLoaded } = useUser()
   const { openSignIn } = useClerk()
@@ -258,6 +311,16 @@ export default function Home() {
   const [paymentSuccess, setPaymentSuccess] = useState(false)
   const [sourceMaterial, setSourceMaterial] = useState<string | null>(null)
   const [showSource, setShowSource] = useState(false)
+  // ── Exportpanelen (export i omgångar) ──
+  const [exportPanelOpen, setExportPanelOpen] = useState(false)
+  // 'pending' = nya och ändrade kort (förvalet), 'custom' = nummer/intervall.
+  const [exportMode, setExportMode] = useState<'pending' | 'custom'>('pending')
+  const [exportRangeText, setExportRangeText] = useState('')
+  const [exportBusy, setExportBusy] = useState(false)
+  // Kvitto efter en export. Visas ovanför korten tills det stängs.
+  const [exportNotice, setExportNotice] = useState<string | null>(null)
+  const exportDialogRef = useRef<HTMLDivElement>(null)
+  const exportRangeRef = useRef<HTMLInputElement>(null)
   // Sessionens rubrik (modellens TITLE-rad). Hämtas tillsammans med källan och
   // används bara som rubrik och filnamn i AI-studiefilen.
   const [sessionTitle, setSessionTitle] = useState<string | null>(null)
@@ -294,6 +357,16 @@ export default function Home() {
   // ──────────────────────────────────────────────────────
 
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+
+  // Exportpanelen: fokus till nummerfältet om det är det valda läget,
+  // annars till dialogen, så att Escape stänger direkt.
+  useEffect(() => {
+    if (!exportPanelOpen) return
+    if (exportMode === 'custom') exportRangeRef.current?.focus()
+    else exportDialogRef.current?.focus()
+    // Bara när panelen öppnas — inte vid varje lägesbyte.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportPanelOpen])
 
   // Auto-scroll AI messages to bottom
   useEffect(() => {
@@ -783,7 +856,7 @@ export default function Home() {
     setCards(updated)
     setEditingIndex(null)
 
-    await fetch(`${API}/api/cards/${sessionId}/${card.id}/content`, {
+    const res = await fetch(`${API}/api/cards/${sessionId}/${card.id}/content`, {
       method: 'PATCH',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -793,7 +866,9 @@ export default function Home() {
         // lämnar kolumnen orörd för cloze och qa i stället för att nolla den.
         ...(isVocab ? { example: editExample } : {}),
       }),
-    })
+    }).catch(() => null)
+    const data = await res?.json().catch(() => null)
+    applyExportStatus(card.id, data?.export_status)
   }
 
   function cancelEdit() {
@@ -833,9 +908,12 @@ export default function Home() {
         return
       }
 
+      const { export_status, ...image } = data
       setCards(prev =>
         prev.map(c =>
-          c.id === cardId ? { ...c, images: [...(c.images ?? []), data as CardImage] } : c
+          c.id === cardId
+            ? { ...c, ...(export_status ?? {}), images: [...(c.images ?? []), image as CardImage] }
+            : c
         )
       )
     } catch {
@@ -867,10 +945,15 @@ export default function Home() {
       setError("We couldn't remove that image. Try again.")
       return
     }
+    const data = await res.json().catch(() => null)
     setCards(prev =>
       prev.map(c =>
         c.id === cardId
-          ? { ...c, images: (c.images ?? []).filter(img => img.id !== imageId) }
+          ? {
+              ...c,
+              ...(data?.export_status ?? {}),
+              images: (c.images ?? []).filter(img => img.id !== imageId),
+            }
           : c
       )
     )
@@ -941,8 +1024,16 @@ export default function Home() {
     )
   }
 
+  // Servern skickar tillbaka exportstatus efter varje ändring som påverkar
+  // kortets fingeravtryck (text, bilder). Äldre backend skickar ingen —
+  // då lämnas kortet orört.
+  function applyExportStatus(cardId: string, status: ExportStatus | undefined) {
+    if (!status) return
+    setCards(prev => prev.map(c => (c.id === cardId ? { ...c, ...status } : c)))
+  }
+
   // --- Export to .apkg ---
-  async function handleExport() {
+  function openExportPanel() {
     // An image upload is added to card_images only after its POST resolves
     // (put_card_image's Storage round-trip, then the DB commit). Exporting
     // while imageBusyIds is non-empty would query card_images before that
@@ -952,20 +1043,33 @@ export default function Home() {
       setError('Wait for images to finish uploading before exporting.')
       return
     }
+    // Förvalet är nya och ändrade kort; finns inga sådana går panelen direkt
+    // till nummerfältet, eftersom det är det enda som återstår.
+    setExportMode(cards.some(needsExport) ? 'pending' : 'custom')
+    setExportPanelOpen(true)
+  }
 
-    // Persist the latest deck name first — covers the case where the field
-    // still has focus and its onBlur write hasn't fired yet.
-    await applyDeckName(deckName)
-    setState('exporting')
+  function closeExportPanel() {
+    if (exportBusy) return
+    setExportPanelOpen(false)
+  }
+
+  async function handleExport(cardIds: string[]) {
+    if (cardIds.length === 0 || exportBusy) return
+    setExportBusy(true)
+    setError('')
     try {
+      // Persist the latest deck name first — covers the case where the field
+      // still has focus and its onBlur write hasn't fired yet.
+      await applyDeckName(deckName)
       const res = await fetch(`${API}/api/export/${sessionId}`, {
         method: 'POST',
-        headers: authHeaders,
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ card_ids: cardIds }),
       })
       if (!res.ok) {
-        const detail = await res.text().catch(() => '')
-        setError(`Export failed (${res.status}). ${detail}`.trim())
-        setState('review')
+        const data = await res.json().catch(() => null)
+        setError(`Export failed (${res.status}). ${data?.detail ?? ''}`.trim())
         return
       }
       // Servern har byggt filen och ger oss en engångslänk. Nedladdningen
@@ -973,14 +1077,22 @@ export default function Home() {
       // en kortlek med bilder är lätt 10–20 MB, och att läsa in den i minnet
       // via fetch gör nedladdningen både onödigt tung och känslig för
       // avbrott — den kan inte återupptas och ger bara "Failed to fetch".
-      const { download_url } = await res.json()
-      window.location.href = `${API}${download_url}`
-      setState('done')
+      // Svaret är en bilaga, så sidan ligger kvar: man fortsätter granska.
+      const data = await res.json()
+      window.location.href = `${API}${data.download_url}`
+
+      const exported: Record<string, ExportStatus> = data.exported ?? {}
+      setCards(prev => prev.map(c => (exported[c.id] ? { ...c, ...exported[c.id] } : c)))
+      const count = Object.keys(exported).length || cardIds.length
+      setExportNotice(
+        `${count} card${count !== 1 ? 's' : ''} exported. Open the downloaded file to import ${count !== 1 ? 'them' : 'it'} into Anki.`
+      )
+      setExportRangeText('')
+      setExportPanelOpen(false)
     } catch (e) {
-      // Without this the rejection is unhandled and the view stays on
-      // 'exporting' forever, with no error and no way back.
       setError(`Export failed: ${e instanceof Error ? e.message : String(e)}`)
-      setState('review')
+    } finally {
+      setExportBusy(false)
     }
   }
 
@@ -1018,6 +1130,9 @@ export default function Home() {
     setShowSource(false)
     setSessionTitle(null)
     setStudyFileSaved(false)
+    setExportPanelOpen(false)
+    setExportRangeText('')
+    setExportNotice(null)
     setSessionId('')
     setDeckName('')
     setShowMultiGenModal(false)
@@ -1142,6 +1257,29 @@ export default function Home() {
   }
 
   const approvedCount = cards.filter(c => c.approved).length
+
+  // ── Export i omgångar ──
+  const pendingCards = cards.filter(needsExport)
+  const pendingNewCount = pendingCards.filter(c => !c.exported_at).length
+  const pendingChangedCount = pendingCards.length - pendingNewCount
+  const exportedCount = cards.filter(c => c.exported_at).length
+  const rangeParse = parseCardRanges(exportRangeText, cards.length)
+  const rangeCards = rangeParse.numbers.map(n => cards[n - 1])
+  const rangeApproved = rangeCards.filter(c => c.approved)
+  const rangeRejectedCount = rangeCards.length - rangeApproved.length
+  const rangeAlreadyExported = rangeApproved.filter(
+    c => c.exported_at && !c.changed_since_export
+  ).length
+  const exportSelection =
+    exportMode === 'pending' ? pendingCards : rangeParse.invalid.length > 0 ? [] : rangeApproved
+  const exportButtonLabel =
+    imageBusyIds.size > 0
+      ? 'Uploading image…'
+      : exportedCount === 0
+        ? `Export ${approvedCount} cards as .apkg →`
+        : pendingCards.length > 0
+          ? `Export ${pendingCards.length} card${pendingCards.length !== 1 ? 's' : ''} →`
+          : 'Export cards →'
 
   // AI-studiefilen: alla kort (även underkända, numrerade som på sidan) plus
   // källtexten, som en .md-fil att ladda upp till en AI-chatt. Rubriken
@@ -1619,18 +1757,33 @@ export default function Home() {
                 <h2 className={styles.reviewTitle}>Review cards</h2>
                 <p className={styles.reviewCount}>
                   {approvedCount} of {cards.length} cards approved
+                  {exportedCount > 0 && ` · ${exportedCount} exported`}
                 </p>
               </div>
               <button
-                onClick={handleExport}
+                onClick={openExportPanel}
                 disabled={approvedCount === 0 || imageBusyIds.size > 0}
                 className={styles.exportBtn}
               >
-                {imageBusyIds.size > 0
-                  ? 'Uploading image…'
-                  : `Export ${approvedCount} cards as .apkg →`}
+                {exportButtonLabel}
               </button>
             </div>
+
+            {/* Kvitto efter export. Sidan ligger kvar — exporten sker i
+                omgångar, så man fortsätter oftast granska direkt efteråt. */}
+            {exportNotice && (
+              <div className={styles.exportNotice} role="status">
+                <span className={styles.exportNoticeIcon} aria-hidden="true">✓</span>
+                <p className={styles.exportNoticeText}>{exportNotice}</p>
+                <button
+                  onClick={() => setExportNotice(null)}
+                  className={styles.exportNoticeClose}
+                  aria-label="Dismiss"
+                >
+                  ×
+                </button>
+              </div>
+            )}
 
             {/* Verktygsrad: källtexten till vänster, AI-studiefilen till
                 höger. Ligger ovanför korten så att filen går att hämta direkt
@@ -1803,6 +1956,23 @@ export default function Home() {
                           >
                             <PencilIcon />
                           </button>
+                          {card.exported_at && (
+                            card.changed_since_export ? (
+                              <span
+                                className={`${styles.exportBadge} ${styles.exportBadgeChanged}`}
+                                title={`Edited after it was exported on ${formatExportDate(card.exported_at)}. Export it again to update it in Anki.`}
+                              >
+                                Changed since export
+                              </span>
+                            ) : (
+                              <span
+                                className={styles.exportBadge}
+                                title="Already in the exported .apkg. Exporting it again updates it in Anki — no duplicate."
+                              >
+                                Exported {formatExportDate(card.exported_at)}
+                              </span>
+                            )
+                          )}
                           <button
                             onClick={() => toggleCard(i)}
                             className={`${styles.approveBtn}${card.approved ? ` ${styles.approveBtnOn}` : ''}`}
@@ -1963,13 +2133,11 @@ export default function Home() {
                 />
               </div>
               <button
-                onClick={handleExport}
+                onClick={openExportPanel}
                 disabled={approvedCount === 0 || imageBusyIds.size > 0}
                 className={styles.exportBtn}
               >
-                {imageBusyIds.size > 0
-                  ? 'Uploading image…'
-                  : `Export ${approvedCount} cards as .apkg →`}
+                {exportButtonLabel}
               </button>
             </div>
 
@@ -2072,45 +2240,166 @@ export default function Home() {
           </>
         )}
 
-        {/* ══════════════════════════════════
-            STEP 3 — Exporting
-        ══════════════════════════════════ */}
-        {state === 'exporting' && (
-          <p className={styles.exportingMsg}>
-            Building .apkg file…
-          </p>
-        )}
-
-        {/* ══════════════════════════════════
-            STEP 4 — Done
-        ══════════════════════════════════ */}
-        {state === 'done' && (
-          <>
-            <div className={styles.doneBox}>
-              <h2 className={styles.doneTitle}>File downloaded</h2>
-              <p className={styles.doneMsg}>
-                dimindo_export.apkg is ready to import into Anki.
-              </p>
-              <ol className={styles.doneSteps}>
-                <li>Open Anki and choose <strong>File → Import</strong>.</li>
-                <li>Select <strong>dimindo_export.apkg</strong>.</li>
-              </ol>
-              <a
-                href="https://apps.ankiweb.net/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className={styles.doneSecondary}
-              >
-                New to Anki? Download it →
-              </a>
-            </div>
-            <button onClick={handleNewDeck} className={styles.resetBtn}>
-              Generate new cards →
-            </button>
-          </>
-        )}
-
       </div>
+
+      {/* ══════════════════════════════════
+          Export panel — export i omgångar
+          Förval: nya och ändrade kort. Alternativ: kortnummer och intervall,
+          samma nummer som på sidan. Underkända kort följer aldrig med.
+      ══════════════════════════════════ */}
+      {exportPanelOpen && (
+        <div
+          className={styles.modalOverlay}
+          role="presentation"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) closeExportPanel()
+          }}
+        >
+          <div
+            ref={exportDialogRef}
+            tabIndex={-1}
+            className={`${styles.modal} ${styles.exportModal}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="export-title"
+            onKeyDown={e => {
+              if (e.key === 'Escape') closeExportPanel()
+            }}
+          >
+            <h2 id="export-title" className={styles.modalTitle}>
+              Export to Anki
+            </h2>
+            <p className={styles.exportLead}>
+              {exportedCount > 0
+                ? `${exportedCount} of ${cards.length} cards are already exported. Exporting a card again updates it in Anki — it never creates a duplicate.`
+                : 'Export everything now, or a few sections at a time as you finish reviewing them.'}
+            </p>
+
+            <div className={styles.exportOptions} role="radiogroup" aria-label="Cards to export">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={exportMode === 'pending'}
+                disabled={pendingCards.length === 0}
+                onClick={() => setExportMode('pending')}
+                className={[
+                  styles.exportOption,
+                  exportMode === 'pending' ? styles.exportOptionActive : '',
+                ].filter(Boolean).join(' ')}
+              >
+                <span className={styles.exportRadio} aria-hidden="true" />
+                <span className={styles.exportOptionBody}>
+                  <span className={styles.exportOptionTitle}>
+                    {exportedCount === 0 ? 'All approved cards' : 'New and changed cards'}
+                  </span>
+                  <span className={styles.exportOptionMeta}>
+                    {pendingCards.length === 0
+                      ? 'Everything approved is already in Anki'
+                      : exportedCount === 0
+                        ? 'Everything you have approved'
+                        : [
+                            pendingNewCount > 0 && `${pendingNewCount} not yet exported`,
+                            pendingChangedCount > 0 && `${pendingChangedCount} changed since export`,
+                          ].filter(Boolean).join(' · ')}
+                  </span>
+                </span>
+                <span className={styles.exportOptionCount}>{pendingCards.length}</span>
+              </button>
+
+              <div
+                role="radio"
+                aria-checked={exportMode === 'custom'}
+                tabIndex={0}
+                onClick={() => {
+                  setExportMode('custom')
+                  exportRangeRef.current?.focus()
+                }}
+                onKeyDown={e => {
+                  if (e.target !== e.currentTarget) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setExportMode('custom')
+                    exportRangeRef.current?.focus()
+                  }
+                }}
+                className={[
+                  styles.exportOption,
+                  exportMode === 'custom' ? styles.exportOptionActive : '',
+                ].filter(Boolean).join(' ')}
+              >
+                <span className={styles.exportRadio} aria-hidden="true" />
+                <span className={styles.exportOptionBody}>
+                  <span className={styles.exportOptionTitle}>Choose cards</span>
+                  <input
+                    ref={exportRangeRef}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label="Card numbers, for example 14–27, 1–13"
+                    className={styles.exportRangeInput}
+                    value={exportRangeText}
+                    placeholder="e.g. 14–27, 1–13"
+                    onFocus={() => setExportMode('custom')}
+                    onChange={e => setExportRangeText(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && exportSelection.length > 0) {
+                        e.preventDefault()
+                        handleExport(exportSelection.map(c => c.id))
+                      }
+                    }}
+                  />
+                  {rangeParse.invalid.length > 0 ? (
+                    <span className={styles.exportRangeError}>
+                      Couldn&apos;t read {rangeParse.invalid.join(', ')} — cards are numbered 1–{cards.length}.
+                    </span>
+                  ) : exportRangeText.trim() === '' ? (
+                    <span className={styles.exportOptionMeta}>
+                      Numbers 1–{cards.length} and ranges, as shown on each card.
+                    </span>
+                  ) : (
+                    <span className={styles.exportOptionMeta}>
+                      {rangeApproved.length} card{rangeApproved.length !== 1 ? 's' : ''} selected
+                      {rangeRejectedCount > 0 && ` · ${rangeRejectedCount} rejected skipped`}
+                      {rangeAlreadyExported > 0 && ` · ${rangeAlreadyExported} already exported`}
+                    </span>
+                  )}
+                </span>
+                <span className={styles.exportOptionCount}>
+                  {exportRangeText.trim() && rangeParse.invalid.length === 0 ? rangeApproved.length : '–'}
+                </span>
+              </div>
+            </div>
+
+            {deckName.trim() && (
+              <p className={styles.exportDeckLine}>
+                Deck <span className={styles.exportDeckName}>{deckName.trim()}</span>
+              </p>
+            )}
+
+            <div className={styles.modalActions}>
+              <button
+                onClick={closeExportPanel}
+                disabled={exportBusy}
+                className={styles.modalBtnGhost}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => handleExport(exportSelection.map(c => c.id))}
+                disabled={exportSelection.length === 0 || exportBusy}
+                className={`${styles.modalBtnSolid} ${styles.exportConfirmBtn}`}
+              >
+                {exportBusy
+                  ? 'Building file…'
+                  : exportSelection.length > 0
+                    ? `Export ${exportSelection.length} card${exportSelection.length !== 1 ? 's' : ''} →`
+                    : 'Export →'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ══════════════════════════════════
           Multi-generation education modal (Pro · >3,000 words · once)

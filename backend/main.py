@@ -1,6 +1,7 @@
 import os
 import uuid
 import json
+import hashlib
 import asyncio
 import logging
 import secrets
@@ -10,7 +11,7 @@ import time
 import stripe
 
 logging.basicConfig(level=logging.INFO)
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from supabase import create_client, Client
 
@@ -1091,6 +1092,34 @@ def load_owned_card(
     return card
 
 
+# ── Exportspårning ───────────────────────────────────────────────────────────
+#
+# Ett kort räknas som "ändrat efter export" när dess fingeravtryck i dag
+# skiljer sig från det som sparades vid exporten. Fingeravtrycket täcker det
+# som syns på kortet i Anki: text, extra, exempelmening och bilderna (deras
+# id i ordning). Kortleksnamnet ingår medvetet inte — en import flyttar inte
+# befintliga kort mellan lekar, så ett namnbyte är inget att skicka om — och
+# inte heller godkänd/underkänd, som bara styr vad som får exporteras.
+
+def card_fingerprint(card: CardModel, images: list[CardImageModel]) -> str:
+    payload = json.dumps(
+        [card.text or "", card.extra or "", card.example or "",
+         [str(img.id) for img in images]],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def card_export_status(card: CardModel, images: list[CardImageModel]) -> dict:
+    """Exportstatus för frontend: när kortet exporterades och om det ändrats sedan."""
+    if not card.exported_at:
+        return {"exported_at": None, "changed_since_export": False}
+    return {
+        "exported_at": card.exported_at.isoformat(),
+        "changed_since_export": card.exported_hash != card_fingerprint(card, images),
+    }
+
+
 def load_card_images(db: Session, card_ids: list) -> dict[str, list[CardImageModel]]:
     """
     Alla bilder för en lista kort i EN fråga, grupperade per kort-id.
@@ -1460,6 +1489,7 @@ async def get_cards(
                 "approved": c.approved,
                 "card_type": c.card_type or 'cloze',
                 "id": str(c.id),
+                **card_export_status(c, images_by_card.get(str(c.id), [])),
                 "images": [
                     {
                         "id": str(img.id),
@@ -1543,10 +1573,13 @@ async def add_card_image(
     signed = await asyncio.to_thread(
         card_image_storage.sign_urls, [path], CARD_IMAGE_URL_TTL_SECONDS
     )
+    images_now = load_card_images(db, [card.id]).get(str(card.id), [])
     return {
         "id": str(row.id),
         "url": signed.get(path),
         "position": row.position,
+        # Bilden ändrar kortets fingeravtryck — frontend uppdaterar etiketten.
+        "export_status": card_export_status(card, images_now),
     }
 
 
@@ -1577,7 +1610,8 @@ async def delete_card_image(
     db.commit()
 
     await asyncio.to_thread(card_image_storage.delete_card_image, path)
-    return {"ok": True}
+    images_now = load_card_images(db, [card.id]).get(str(card.id), [])
+    return {"ok": True, "export_status": card_export_status(card, images_now)}
 
 
 # ── /api/cards/{session_id}/{card_id}/content ─────────────────────────────────
@@ -1611,7 +1645,8 @@ async def update_card_content(
         card.approved = body["approved"]
 
     db.commit()
-    return {"ok": True}
+    images_now = load_card_images(db, [card.id]).get(str(card.id), [])
+    return {"ok": True, "export_status": card_export_status(card, images_now)}
 
 
 # ── /api/export/{session_id} ──────────────────────────────────────────────────
@@ -1644,21 +1679,40 @@ def _sweep_expired_exports() -> None:
                 pass
 
 
+class ExportRequest(BaseModel):
+    # Vilka kort som ska med. None (eller ingen body alls) = alla godkända,
+    # som före export i omgångar. Underkända kort filtreras bort även om de
+    # finns i listan — godkänd betyder fortfarande "bra kort".
+    card_ids: list[str] | None = None
+
+
 @app.post("/api/export/{session_id}")
 async def export(
     session_id: str,
+    body: ExportRequest | None = None,
     user_id: str = Depends(get_user_id),
     db: Session = Depends(get_db)
 ):
-    """Exporterar godkända kort som .apkg-fil."""
-    cards = db.query(CardModel).filter(
+    """
+    Exporterar godkända kort som .apkg-fil — alla, eller ett urval.
+
+    Korten märks som exporterade (tid + fingeravtryck) först när paketet är
+    byggt. En export som fallerar lämnar alltså inga kort felaktigt märkta.
+    """
+    query = db.query(CardModel).filter(
         CardModel.session_id == session_id,
         CardModel.user_id == user_id,
         CardModel.approved == True
-    ).order_by(CardModel.position).all()
+    )
+    if body is not None and body.card_ids is not None:
+        wanted = [parse_uuid(cid, "Kort") for cid in body.card_ids]
+        if not wanted:
+            raise HTTPException(status_code=400, detail="No cards selected.")
+        query = query.filter(CardModel.id.in_(wanted))
+    cards = query.order_by(CardModel.position).all()
 
     if not cards:
-        raise HTTPException(status_code=400, detail="Inga godkända kort att exportera")
+        raise HTTPException(status_code=400, detail="No approved cards to export.")
 
     # Bilderna hämtas ur Storage och skrivs till en temporär mapp som genanki
     # läser vid paketeringen. Mappen raderas så fort .apkg-filen är skriven.
@@ -1676,6 +1730,9 @@ async def export(
     try:
         cards_data = [
             {
+                # Kortets id blir dess fasta identitet i Anki (se exporter.py):
+                # samma kort exporterat igen uppdateras i stället för att dubbleras.
+                "id": str(c.id),
                 "text": c.text,
                 "extra": c.extra or "",
                 "example": c.example or "",
@@ -1693,6 +1750,14 @@ async def export(
         if media_dir:
             shutil.rmtree(media_dir, ignore_errors=True)
 
+    # Paketet finns — nu märks korten. Fingeravtrycket sparas så att en senare
+    # ändring kan upptäckas och kortet hamnar i nästa exports förval.
+    exported_at = datetime.now(timezone.utc)
+    for c in cards:
+        c.exported_at = exported_at
+        c.exported_hash = card_fingerprint(c, images_by_card.get(str(c.id), []))
+    db.commit()
+
     _sweep_expired_exports()
     token = secrets.token_urlsafe(32)
     _EXPORT_DOWNLOADS[token] = (output_path, time.time() + EXPORT_TOKEN_TTL_SECONDS)
@@ -1700,6 +1765,10 @@ async def export(
     return {
         "download_url": f"/api/export/download/{token}",
         "size": os.path.getsize(output_path),
+        "exported": {
+            str(c.id): card_export_status(c, images_by_card.get(str(c.id), []))
+            for c in cards
+        },
     }
 
 

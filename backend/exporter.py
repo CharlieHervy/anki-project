@@ -1,5 +1,5 @@
+import hashlib
 import genanki
-import random
 
 CLOZE_MODEL_ID = 1607392319
 BASIC_MODEL_ID = 1607392320
@@ -345,6 +345,30 @@ hr#answer {
     )
 
 
+def stable_deck_id(deck_name: str) -> int:
+    """
+    Samma kortleksnamn ger alltid samma deck-id. Export i omgångar gör att
+    flera .apkg-filer bär samma lek; med ett slumpat id per fil vore det upp
+    till Ankis namnmatchning att de hamnar i samma lek. Fast id gör det säkert.
+    Intervallet är detsamma som det slumpade id:t tidigare låg i.
+    """
+    digest = hashlib.sha256(deck_name.encode('utf-8')).digest()
+    return (1 << 30) + int.from_bytes(digest[:4], 'big') % (1 << 30)
+
+
+def stable_note_guid(card: dict) -> str | None:
+    """
+    Fast identitet i Anki utifrån kortets id i Dimindo, i stället för genankis
+    standard (en hash av fältens innehåll). Med innehållshashen blev ett kort
+    som rättats efter exporten ett NYTT kort vid nästa import — en dubblett.
+    Med id-baserad guid känner Anki igen kortet och uppdaterar det, med
+    repetitionshistoriken kvar. None (saknat id) faller tillbaka på genankis
+    standard.
+    """
+    card_id = card.get('id')
+    return genanki.guid_for('dimindo-card', card_id) if card_id else None
+
+
 def export_to_apkg(
     cards: list[dict],
     output_path: str,
@@ -373,8 +397,7 @@ def export_to_apkg(
     for card in cards:
         deck_name = card.get('deck', 'Huvudmeny')
         if deck_name not in decks_dict:
-            deck_id = random.randrange(1 << 30, 1 << 31)
-            decks_dict[deck_name] = genanki.Deck(deck_id, deck_name)
+            decks_dict[deck_name] = genanki.Deck(stable_deck_id(deck_name), deck_name)
 
         if card.get('card_type') == 'vocab':
             # Dimindo_Vocab har ett eget Image-fält, till skillnad från
@@ -385,6 +408,7 @@ def export_to_apkg(
             # tecken för tecken mot det användaren skrivit.
             note = genanki.Note(
                 model=vocab_model,
+                guid=stable_note_guid(card),
                 fields=[
                     card.get('text', ''),
                     card.get('extra', ''),
@@ -407,6 +431,7 @@ def export_to_apkg(
                 back = f'{back}<div class="bild-container">{bild}</div>'
             note = genanki.Note(
                 model=basic_model,
+                guid=stable_note_guid(card),
                 fields=[
                     card.get('text', ''),
                     back,
@@ -417,6 +442,7 @@ def export_to_apkg(
         else:
             note = genanki.Note(
                 model=cloze_model,
+                guid=stable_note_guid(card),
                 fields=[
                     card.get('text', ''),
                     card.get('extra', ''),

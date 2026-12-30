@@ -866,6 +866,30 @@
   color: var(--ink);
 }
 
+/* Export status — a quiet chip in the header strip, right-aligned just
+   before the approve disc. "Exported" stays neutral; "Changed since export"
+   borrows the gold accent because it is the one state that asks for action. */
+.exportBadge {
+  margin-left: auto;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.58rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border: 1px solid var(--rule);
+  background: #f3f0e9;
+  border-radius: 999px;
+  padding: 3px 9px;
+  white-space: nowrap;
+  cursor: default;
+}
+.exportBadgeChanged {
+  color: #8a6a1c;
+  background: #faf3df;
+  border-color: #e6d39d;
+}
+.exportBadge + .approveBtn { margin-left: 8px; }
+
 /* ── Zone 1 + Zone 2 — shared white panel ── */
 .cardPanel {
   background: white;
@@ -1812,6 +1836,209 @@
   transition: background 0.15s, transform 0.1s;
 }
 .modalBtnSolid:hover { background: #333; transform: translateY(-1px); }
+.modalBtnSolid:disabled,
+.modalBtnGhost:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+.modalBtnSolid:disabled:hover { background: var(--ink); }
+
+/* ─────────────────────────────────────────────
+   Export panel
+   Two selectable rows on the shared modal shell. The rows reuse the card
+   vocabulary — beige shell, white when active, ink ring for the choice —
+   so the panel reads as part of the review page rather than a system dialog.
+───────────────────────────────────────────── */
+.exportModal {
+  max-width: 500px;
+  outline: none;
+}
+
+.exportLead {
+  font-size: 0.85rem;
+  font-weight: 300;
+  line-height: 1.6;
+  color: var(--muted);
+  margin: -4px 0 20px;
+}
+
+.exportOptions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.exportOption {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  padding: 14px 16px;
+  background: #f7f5f0;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-family: 'DM Sans', sans-serif;
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.exportOption:hover { border-color: var(--muted); }
+.exportOption:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.exportOption:disabled { opacity: 0.5; cursor: not-allowed; }
+.exportOption:disabled:hover { border-color: var(--rule); }
+.exportOptionActive {
+  background: white;
+  border-color: var(--ink);
+  box-shadow: 0 1px 0 rgba(13, 13, 13, 0.04), 0 4px 14px rgba(13, 13, 13, 0.06);
+}
+.exportOptionActive:hover { border-color: var(--ink); }
+
+/* Radio — empty ring, filled ink dot when chosen. */
+.exportRadio {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1px solid var(--rule);
+  background: white;
+  position: relative;
+  transition: border-color 0.15s;
+}
+.exportOptionActive .exportRadio { border-color: var(--ink); }
+.exportOptionActive .exportRadio::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.exportOptionBody {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.exportOptionTitle {
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+
+.exportOptionMeta {
+  font-size: 0.78rem;
+  font-weight: 300;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+/* The count sits on the right like a tally — the number you are about to ship. */
+.exportOptionCount {
+  flex-shrink: 0;
+  min-width: 2ch;
+  text-align: right;
+  font-family: 'DM Serif Display', serif;
+  font-size: 1.35rem;
+  line-height: 1;
+  color: var(--ink);
+  margin-top: 1px;
+}
+.exportOption:not(.exportOptionActive) .exportOptionCount { color: var(--muted); }
+
+.exportRangeInput {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 4px 0 2px;
+  padding: 8px 11px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.82rem;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+  background: white;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.exportRangeInput:focus { border-color: var(--ink); }
+.exportRangeInput::placeholder { color: #b5aea1; }
+
+.exportRangeError {
+  font-size: 0.78rem;
+  color: #b04a2a;
+  line-height: 1.45;
+}
+
+.exportDeckLine {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: -4px 0 20px;
+}
+.exportDeckName {
+  text-transform: none;
+  letter-spacing: 0.02em;
+  font-size: 0.75rem;
+  color: var(--ink);
+  margin-left: 6px;
+}
+
+.exportConfirmBtn { min-width: 150px; }
+
+@media (max-width: 520px) {
+  .modal.exportModal { padding: 24px 20px; }
+  .exportOption { padding: 12px 14px; }
+}
+
+/* Receipt after an export — white strip with an ink tick, sitting between the
+   review header and the tools row. Not green: the page has no success hue,
+   and ink-on-white is how the rest of Dimindo says "done". */
+.exportNotice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: white;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--ink);
+  border-radius: 4px;
+  padding: 12px 16px;
+  margin: -12px 0 24px;
+  animation: modalEnter 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.exportNoticeIcon {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--ink);
+  color: white;
+  font-size: 0.7rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.exportNoticeText {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.exportNoticeClose {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 1.1rem;
+  line-height: 1;
+  padding: 0;
+  transition: color 0.15s;
+}
+.exportNoticeClose:hover { color: var(--ink); }
 /* ─────────────────────────────────────────────
    Skipped rows (glossary)
    Rader extraktionen inte kunde läsa säkert. Ingen granskare kontrollerar

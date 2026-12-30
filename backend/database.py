@@ -57,6 +57,12 @@ class CardModel(Base):
     # Exempelmening, bara på glosortkort. Nullbar: cloze- och qa-kort har
     # ingen. Se sql/vocab_example.sql.
     example = Column(String)
+    # Exportspårning, se sql/card_export_tracking.sql. exported_at är när
+    # kortet senast exporterades (null = aldrig). exported_hash är kortets
+    # fingeravtryck vid den exporten; skiljer det sig från dagens är kortet
+    # "ändrat efter export".
+    exported_at = Column(DateTime(timezone=True))
+    exported_hash = Column(String)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     session = relationship("SessionModel", back_populates="cards")
     images = relationship(
