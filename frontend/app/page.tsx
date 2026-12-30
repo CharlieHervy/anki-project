@@ -1275,11 +1275,9 @@ export default function Home() {
   const exportButtonLabel =
     imageBusyIds.size > 0
       ? 'Uploading image…'
-      : exportedCount === 0
-        ? `Export ${approvedCount} cards as .apkg →`
-        : pendingCards.length > 0
-          ? `Export ${pendingCards.length} card${pendingCards.length !== 1 ? 's' : ''} →`
-          : 'Export cards →'
+      // Fast text: knappen öppnar en panel där urvalet görs, så den ska inte
+      // lova ett visst antal eller en viss filtyp.
+      : 'Export cards to Anki →'
 
   // AI-studiefilen: alla kort (även underkända, numrerade som på sidan) plus
   // källtexten, som en .md-fil att ladda upp till en AI-chatt. Rubriken
