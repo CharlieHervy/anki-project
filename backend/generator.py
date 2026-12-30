@@ -1053,8 +1053,7 @@ stated in <qa_format> under "When Q&A is chosen."
 **Status and scope**
 
 
-Cloze deletion is the primary format and the sole output format of the
-current version. Use it for declarative knowledge: definitions,
+Cloze deletion is the primary format. Use it for declarative knowledge: definitions,
 taxonomies, specific values, and discrete causal facts — the knowledge
 whose unit is a single retrievable concept.
 
