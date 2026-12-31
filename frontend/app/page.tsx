@@ -1011,10 +1011,15 @@ export default function Home() {
   // (no fallback, no blocking), exactly as specified.
   async function applyDeckName(name: string) {
     if (!sessionId || cards.length === 0) return
+    // Bara kort vars kortlek faktiskt ändras skickas till servern. Förut gick
+    // en förfrågan iväg för varje kort vid varje export — hundratals på en
+    // gång — vilket kunde få exporten att hänga sig.
+    const changed = cards.filter(c => (c.deck ?? '') !== name)
+    if (changed.length === 0) return
     const updated = cards.map(c => ({ ...c, deck: name }))
     setCards(updated)
     await Promise.all(
-      updated.map(card =>
+      changed.map(card =>
         fetch(`${API}/api/cards/${sessionId}/${card.id}/content`, {
           method: 'PATCH',
           headers: { ...authHeaders, 'Content-Type': 'application/json' },
